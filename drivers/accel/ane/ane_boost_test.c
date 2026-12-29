@@ -5,6 +5,7 @@
  * ane_boost.c when KUnit is reachable.
  */
 #include <kunit/test.h>
+#include <kunit/visibility.h>
 #include <linux/delay.h>
 #include <linux/kobject.h>
 
@@ -324,6 +325,18 @@ static void ane_boost_suspend_drops_pending_and_recovery_test(struct kunit *test
 						  FREQ_QOS_MIN),
 			FREQ_QOS_MIN_DEFAULT_VALUE);
 
+	/* Wedged system sleep likewise clears busy and drops CPU boost. */
+	ane_boost_begin(&s->ane);
+	KUNIT_EXPECT_TRUE(test, ane_boost_test_is_on(b));
+	s->ane.sleep_wedged = true;
+	ane_boost_suspend(&s->ane);
+	s->ane.sleep_wedged = false;
+	KUNIT_EXPECT_FALSE(test, ane_boost_test_is_on(b));
+	KUNIT_EXPECT_FALSE(test, b->busy);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&policy->constraints,
+						  FREQ_QOS_MIN),
+			FREQ_QOS_MIN_DEFAULT_VALUE);
+
 	/* Next submit after suspend/recovery re-applies boost cleanly. */
 	ane_boost_begin(&s->ane);
 	KUNIT_EXPECT_TRUE(test, ane_boost_test_is_on(b));
@@ -352,3 +365,5 @@ static struct kunit_suite ane_boost_test_suite = {
 };
 
 kunit_test_suite(ane_boost_test_suite);
+
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

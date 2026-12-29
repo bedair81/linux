@@ -92,6 +92,16 @@ static const struct asc_format asc_formats[] = {
 		.fourcc = V4L2_PIX_FMT_APPLE_L8V0, .layout = 0xc, .code = 0x78,
 		.sampling = 0x46, .swizzle = ASC_SWIZZLE_CBCR, .planes = 2,
 		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true, .lossless = true,
+	}, {
+		/* Apple Interchange 8-bit 4:2:0 (MSR23). */
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12, .layout = 0xc, .code = 0x78,
+		.planes = 2, .bpp = { 1, 2 }, .hsub = 2, .vsub = 2,
+		.yuv = true, .msr23_only = true, .interchange = true,
+	}, {
+		/* Apple Interchange 10-bit 4:2:0 dense (MSR23). */
+		.fourcc = V4L2_PIX_FMT_APPLE_AX03, .layout = 0xc, .code = 0x7c,
+		.planes = 2, .bpp = { 2, 4 }, .hsub = 2, .vsub = 2,
+		.yuv = true, .wide = true, .msr23_only = true, .interchange = true,
 	},
 };
 
@@ -111,6 +121,32 @@ void asc_lossless_geom(u32 width, u32 height, struct asc_lossless_geom *g)
 	g->bytes = g->c_meta + grid * grid * 8;
 }
 EXPORT_SYMBOL_IF_KUNIT(asc_lossless_geom);
+
+void asc_interchange_geom(u32 width, u32 height, bool tenbit,
+			  struct asc_interchange_geom *g)
+{
+	u32 y_tx = DIV_ROUND_UP(width, 32);
+	u32 y_ty = DIV_ROUND_UP(height, 32);
+	u32 c_tx = DIV_ROUND_UP(DIV_ROUND_UP(width, 2), 16);
+	u32 c_ty = DIV_ROUND_UP(DIV_ROUND_UP(height, 2), 16);
+	u32 y_tb = tenbit ? 1280 : 1024;
+	u32 c_tb = tenbit ? 640 : 512;
+	u32 y_data, y_meta_sz, c_data, c_meta_sz;
+
+	if (!g)
+		return;
+	g->y_pitch = y_tx * y_tb;
+	y_data = ALIGN(y_tx * y_ty * y_tb, 128);
+	y_meta_sz = ALIGN(roundup_pow_of_two(y_tx) * roundup_pow_of_two(y_ty) * 32, 128);
+	g->y_meta = y_data;
+	g->c = g->y_meta + y_meta_sz;
+	g->c_pitch = c_tx * c_tb;
+	c_data = ALIGN(c_tx * c_ty * c_tb, 128);
+	c_meta_sz = ALIGN(roundup_pow_of_two(c_tx) * roundup_pow_of_two(c_ty) * 8, 128);
+	g->c_meta = g->c + c_data;
+	g->bytes = g->c_meta + c_meta_sz;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_interchange_geom);
 
 const struct asc_format *asc_format_by_index(unsigned int index)
 {
@@ -317,9 +353,16 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 			   const struct asc_image *img)
 {
 	const struct asc_format *f = img->fmt;
+	u32 bw = img->buf_width ?: img->width;
+	u32 bh = img->buf_height ?: img->height;
 	/* Plane 2 is never used; the engine still takes it at luma size. */
-	u32 pw[3] = { img->width, img->width / f->hsub, img->width };
-	u32 ph[3] = { img->height, img->height / f->vsub, img->height };
+	u32 pw[3] = { bw, bw / f->hsub, bw };
+	u32 ph[3] = { bh, bh / f->vsub, bh };
+	u32 off[3] = {
+		img->top << 16 | img->left,
+		(img->top / f->vsub) << 16 | (img->left / f->hsub),
+		0,
+	};
 	unsigned int i, nplanes = f->planes == 1 ? 3 : f->planes;
 
 	asc_emit(e, r->layout, f->layout);
@@ -353,23 +396,27 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 		}
 	}
 	for (i = 0; i < 3; i++)
-		asc_emit(e, r->offset + 4 * i, 0);
+		asc_emit(e, r->offset + 4 * i, i < f->planes ? off[i] : 0);
 	asc_emit(e, r->swizzle, f->swizzle);
 	asc_emit(e, r->size, img->width);
 	asc_emit(e, r->size + 4, img->height);
 	for (i = 0; i < 3; i++) {
-		asc_emit(e, r->plane_width + 4 * i, f->planes == 1 ? img->width : pw[i]);
-		asc_emit(e, r->plane_height + 4 * i, f->planes == 1 ? img->height : ph[i]);
+		asc_emit(e, r->plane_width + 4 * i, f->planes == 1 ? bw : pw[i]);
+		asc_emit(e, r->plane_height + 4 * i, f->planes == 1 ? bh : ph[i]);
 	}
 }
 
-/* Per-plane memory request words, as the engine is driven on macOS. */
+/*
+ * Per-plane memory request words, as the engine is driven on macOS. Bit 1 of
+ * the 0x13810 (read) and 0x13c10 (write) words marks 16-bit samples: macOS
+ * sets it for a P010 source, and the write words have the same layout.
+ */
 static void asc_emit_memory(struct asc_emit *e, const struct asc_job *job)
 {
 	const struct asc_format *s = job->src.fmt, *d = job->dst.fmt;
 	u32 rdma_base = job->msr10 ? 0x1e0 : 0x204;
 	u32 wdma_base = job->msr10 ? 0x2cc : 0x2e4;
-	u32 wide = s->wide ? BIT(1) : 0;
+	u32 rwide = s->wide ? BIT(1) : 0, wwide = d->wide ? BIT(1) : 0;
 	unsigned int i;
 
 	for (i = 0; i < 4; i++) {
@@ -387,14 +434,14 @@ static void asc_emit_memory(struct asc_emit *e, const struct asc_job *job)
 
 	for (i = 0; i < 4; i++)
 		asc_emit(e, 0x13800 + 4 * i, 0);
-	asc_emit(e, 0x13810, 0x8 | wide);
-	asc_emit(e, 0x13814, (s->yuv ? 0x28 : 0x8) | wide);
-	asc_emit(e, 0x13818, (s->yuv ? 0x28 : 0x8) | wide);
+	asc_emit(e, 0x13810, 0x8 | rwide);
+	asc_emit(e, 0x13814, (s->yuv ? 0x28 : 0x8) | rwide);
+	asc_emit(e, 0x13818, (s->yuv ? 0x28 : 0x8) | rwide);
 	asc_emit(e, 0x1381c, s->yuv ? 0x20 : 0x8);
 	asc_emit(e, 0x13c04, 0);
-	asc_emit(e, 0x13c10, 0x8);
-	asc_emit(e, 0x13c14, d->yuv ? 0x28 : 0x8);
-	asc_emit(e, 0x13c18, d->yuv ? 0x28 : 0x8);
+	asc_emit(e, 0x13c10, 0x8 | wwide);
+	asc_emit(e, 0x13c14, (d->yuv ? 0x28 : 0x8) | wwide);
+	asc_emit(e, 0x13c18, (d->yuv ? 0x28 : 0x8) | wwide);
 	asc_emit(e, 0x13c1c, d->yuv ? 0x20 : 0x8);
 	asc_emit(e, 0x13c00, 1);
 }
@@ -754,13 +801,24 @@ static const struct asc_reg asc_job_fixed_msr20[] = {
 static bool asc_image_ok(const struct asc_image *img, bool msr10)
 {
 	const struct asc_format *f = img->fmt;
+	u32 bw, bh;
 	unsigned int i;
 	u64 min_stride;
 
 	if (!f || f->msr23_only || !f->hsub || !f->vsub || !f->planes ||
 	    f->planes > ASC_MAX_PLANES || !img->width || !img->height)
 		return false;
-	if (img->width % f->hsub || img->height % f->vsub)
+	if (!!img->buf_width != !!img->buf_height)
+		return false;
+	bw = img->buf_width ?: img->width;
+	bh = img->buf_height ?: img->height;
+	if (img->left > U16_MAX || img->top > U16_MAX ||
+	    img->left > bw || img->width > bw - img->left ||
+	    img->top > bh || img->height > bh - img->top)
+		return false;
+	if (img->width % f->hsub || img->height % f->vsub ||
+	    bw % f->hsub || bh % f->vsub ||
+	    img->left % f->hsub || img->top % f->vsub)
 		return false;
 	if (msr10) {
 		for (i = 0; i < f->planes; i++) {
@@ -771,9 +829,12 @@ static bool asc_image_ok(const struct asc_image *img, bool msr10)
 		}
 	}
 	if (f->lossless) {
-		u64 tx = DIV_ROUND_UP_ULL(img->width, 32);
-		u64 ty = DIV_ROUND_UP_ULL(img->height, 32);
+		u64 tx = DIV_ROUND_UP_ULL(bw, 32);
+		u64 ty = DIV_ROUND_UP_ULL(bh, 32);
 		u64 grid, y_pitch, c_pitch, bytes;
+
+		if (img->left || img->top || img->width != bw || img->height != bh)
+			return false;
 
 		if (tx > U32_MAX / 1024 || ty > U32_MAX / 1024)
 			return false;
@@ -785,11 +846,11 @@ static bool asc_image_ok(const struct asc_image *img, bool msr10)
 			return false;
 		return img->stride[0] >= y_pitch && img->stride[1] >= c_pitch;
 	}
-	if (check_mul_overflow((u64)img->width, (u64)f->bpp[0], &min_stride) ||
+	if (check_mul_overflow((u64)bw, (u64)f->bpp[0], &min_stride) ||
 	    img->stride[0] < min_stride)
 		return false;
 	if (f->planes > 1) {
-		u64 cw = img->width / f->hsub;
+		u64 cw = bw / f->hsub;
 
 		if (check_mul_overflow(cw, (u64)f->bpp[1], &min_stride) ||
 		    img->stride[1] < min_stride)
@@ -814,6 +875,9 @@ int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max
 	unsigned int i;
 
 	if (!job || (!w && max) || (job->msr10 && job->msr20))
+		return -EINVAL;
+	/* Destination compose is applied to dst.dva by the caller. */
+	if (job->dst.left || job->dst.top || job->dst.buf_width || job->dst.buf_height)
 		return -EINVAL;
 	s = job->src.fmt;
 	d = job->dst.fmt;

@@ -126,8 +126,8 @@ static bool centauri_keep(void **saved, u32 *saved_len, const void *src, u32 len
 /*
  * A restart frees the secondary memory and the Alpha DRAM log, and with them
  * the crash region and the log of the firmware that stopped. Keep copies,
- * read through "firmware_crash_saved" and "firmware_log_saved". Called with
- * boot_lock held, before the restart frees anything.
+ * read through "firmware_crash_saved" and "firmware_log_saved" in debugfs.
+ * Called with boot_lock held, before the restart frees anything.
  */
 void centauri_save_crash(struct centauri *c)
 {
@@ -135,7 +135,8 @@ void centauri_save_crash(struct centauri *c)
 	u32 offset, length;
 
 	lockdep_assert_held(&c->boot_lock);
-	if (!c->ipc)
+	/* Nothing can read the copies without debugfs. */
+	if (!IS_ENABLED(CONFIG_DEBUG_FS) || !c->ipc)
 		return;
 	secondary = c->ipc->secondary;
 	if (secondary &&
@@ -617,7 +618,7 @@ int centauri_start_ipc(struct centauri *c)
 		ret = ret ?: -EIO;
 		goto failed;
 	}
-	ipc->window = buffer_alloc(c, 1, SZ_16M);
+	ipc->window = buffer_alloc(c, 1, CEN_ALPHA_WINDOW_SIZE);
 	if (!ipc->window) {
 		ret = -ENOMEM;
 		goto failed;
@@ -629,12 +630,12 @@ int centauri_start_ipc(struct centauri *c)
 		goto failed;
 	writel(lower_32_bits(ipc->window->dma), ipc->bar[1] + 0x18);
 	writel(upper_32_bits(ipc->window->dma), ipc->bar[1] + 0x1c);
-	writel(SZ_16M, ipc->bar[1] + 0x20);
+	writel(CEN_ALPHA_WINDOW_SIZE, ipc->bar[1] + 0x20);
 	ret = handshake(ipc->bar[1], &ipc->alpha, 0xc, 0x10, 0x1028);
 	if (ret)
 		goto failed;
 	dev_info(&c->pdev->dev, "Alpha Wi-Fi firmware running; IPC handshake complete\n");
-	return centauri_wifi_register(c);
+	return centauri_wifi_register(c, c->board ? c->board->proto : NULL);
 failed:
 	dev_err(&c->pdev->dev, "IPC bootstrap failed: %d (Control stage=%#x)\n",
 		ret, readl(c->bar + 0x8000));
@@ -800,6 +801,46 @@ int centauri_alpha_set_irq_wake(struct centauri *c, bool enable)
 	return 0;
 }
 
+static u32 control_sleep_status(struct centauri *c)
+{
+	return le32_to_cpu(READ_ONCE(*(__le32 *)(c->ipc->control.buffer->cpu + 0x70)));
+}
+
+bool centauri_control_running(struct centauri *c)
+{
+	return c->ipc && c->ipc->control.buffer && c->bar &&
+	       readl(c->bar + 0x8000) == 2 && readl(c->bar + 0x8050) == 2;
+}
+
+int centauri_control_sleep(struct centauri *c, bool asleep)
+{
+	u32 status;
+	int ret;
+
+	if (!centauri_control_running(c))
+		return -EIO;
+	dma_wmb();
+	writel(asleep ? 3 : 0, c->bar + 0x9078);
+	ret = read_poll_timeout(control_sleep_status, status,
+				(asleep ? status == 3 : status <= 1) ||
+				readl(c->bar + 0x8000) != 2,
+				100, 2000000, false, c);
+	dma_rmb();
+	if (readl(c->bar + 0x8000) != 2)
+		ret = -EIO;
+	if (ret)
+		dev_err(&c->pdev->dev,
+			"Control ACIPC host %s failed: ret=%d status=%u exec=%u ipc=%u\n",
+			asleep ? "sleep" : "wake", ret, status,
+			readl(c->bar + 0x8000), readl(c->bar + 0x8050));
+	else
+		dev_dbg(&c->pdev->dev,
+			"Control ACIPC host %s: status=%u exec=%u ipc=%u\n",
+			asleep ? "sleep" : "wake", status,
+			readl(c->bar + 0x8000), readl(c->bar + 0x8050));
+	return ret;
+}
+
 int centauri_alpha_resources(struct centauri *c, struct cen_alpha_resources *resources)
 {
 	struct centauri_ipc *ipc = c->ipc;
@@ -837,3 +878,57 @@ int centauri_alpha_log_buffer(struct centauri *c, void **cpu, dma_addr_t *dma, s
 	*size = ipc->alpha_log->size;
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_APPLE_CENTAURI_KUNIT_TEST)
+#include <kunit/test.h>
+
+static void centauri_control_running_test(struct kunit *test)
+{
+	struct centauri *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	struct centauri_ipc *ipc = kunit_kzalloc(test, sizeof(*ipc), GFP_KERNEL);
+	struct cen_buffer *buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
+	void *bar = kunit_kzalloc(test, 0x8054, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_NOT_NULL(test, ipc);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, bar);
+
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+
+	c->ipc = ipc;
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+
+	ipc->control.buffer = buf;
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+
+	c->bar = (void __iomem *)bar;
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+
+	writel(2, c->bar + 0x8000);
+	writel(2, c->bar + 0x8050);
+	KUNIT_EXPECT_TRUE(test, centauri_control_running(c));
+
+	/* Firmware halted with IPC kept (e.g. after 3 restarts or stuck DMA). */
+	writel(3, c->bar + 0x8000);
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+	KUNIT_EXPECT_EQ(test, centauri_control_sleep(c, true), -EIO);
+
+	/* IPC stage not ready while exec stage is 2. */
+	writel(2, c->bar + 0x8000);
+	writel(0, c->bar + 0x8050);
+	KUNIT_EXPECT_FALSE(test, centauri_control_running(c));
+}
+
+static struct kunit_case centauri_ipc_cases[] = {
+	KUNIT_CASE(centauri_control_running_test),
+	{}
+};
+
+static struct kunit_suite centauri_ipc_suite = {
+	.name = "apple-centauri-ipc",
+	.test_cases = centauri_ipc_cases,
+};
+
+kunit_test_suite(centauri_ipc_suite);
+#endif

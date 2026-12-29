@@ -77,18 +77,21 @@ struct device_node {
     const char *name, *conflict;
     bool inherited, firmware, status;
 };
-struct device { struct device_node *of_node; };
+struct device { struct device_node *of_node; struct dev_pm_domain *pm_domain; };
 static int dev_err_probe(struct device *d, int err, const char *fmt, ...)
 { (void)d; (void)fmt; return err; }
 struct platform_device { struct device dev; };
 struct dev_pm_ops { int (*runtime_suspend)(struct device *); };
 struct dev_pm_domain { struct dev_pm_ops ops; };
+struct gpd_dev_ops { int (*start)(struct device *); };
 struct generic_pm_domain {
     struct dev_pm_domain domain;
+    struct gpd_dev_ops dev_ops;
     const char *name;
     unsigned flags, status, slock;
     int (*power_on)(struct generic_pm_domain *), (*power_off)(struct generic_pm_domain *);
 };
+#define pd_to_genpd(pd) container_of((pd), struct generic_pm_domain, domain)
 struct of_phandle_args { struct device_node *np; int args_count, args[8]; };
 struct of_phandle_iterator { struct device_node *node; };
 struct reset_controller_dev {
@@ -110,7 +113,7 @@ static unsigned parent_attach_count;
 static bool platform_handoff, firmware_path;
 #define CONFIG_APPLE_T8132_PLATFORM_HANDOFF platform_handoff
 #define IS_ENABLED(option) (option)
-static bool apple_t8132_firmware_path(void) { return firmware_path; }
+static bool apple_t8132_qualified_firmware(void) { return firmware_path; }
 static bool apple_sleep_domain_is_down(struct device_node *n) { (void)n; return false; }
 struct apple_sleep;
 struct sleep_ops { bool (*domain_kept)(struct apple_sleep *s, int off); };
@@ -168,6 +171,7 @@ static void of_node_put(struct device_node *n) { (void)n; }
 static struct regmap *syscon_node_to_regmap(struct device_node *n) { (void)n; return &map; }
 static void *devm_kzalloc(struct device *d, size_t s, int flags)
 { (void)d; (void)flags; return calloc(1,s); }
+#define devm_kzalloc_obj(dev, obj) devm_kzalloc(dev, sizeof(obj), 0)
 static void *driver_data;
 static void platform_set_drvdata(struct platform_device *p, void *v) { (void)p; driver_data=v; }
 static int regmap_read(struct regmap *m, u32 offset, u32 *v)
@@ -208,7 +212,8 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto
 '''
     names = ["apple_pmgr_ps_linux_owned", "apple_pmgr_ps_set",
              "apple_pmgr_ps_is_active", "apple_pmgr_ps_check_inherited", "apple_pmgr_ps_power_on",
-             "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
+             "apple_pmgr_ps_start_dev", "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert",
+             "apple_pmgr_reset_deassert",
              "apple_pmgr_reset_reset", "apple_pmgr_reset_status", "apple_pmgr_reset_xlate",
              "apple_pmgr_ps_hold_parents", "apple_pmgr_ps_release_parents",
              "apple_pmgr_ps_check_parents", "apple_pmgr_t6030_atc3_usb_needs_always_on",

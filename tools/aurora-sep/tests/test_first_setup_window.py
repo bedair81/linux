@@ -39,13 +39,13 @@ class FirstSetupWindowTest(unittest.TestCase):
 
     def test_provisioning_opens_the_window_before_the_intent_and_the_create(self):
         steps = [
-            "self.sks_req_create_identity_keybag(",
+            "build(first)",
             "store.open_first_setup()",
             "SetupWindow {",
             "store.guard_listed_now()",
             "KeybagCreateIntent::new(",
-            "intent.sending()",
             "crate::xart_guard::KeybagSetupWindow::open()",
+            "self.sks_send_identity_create(",
             "self.sks_req_copy_keybag(handle)",
             "pin_window.end_copy()",
             "let committed =",
@@ -64,8 +64,13 @@ class FirstSetupWindowTest(unittest.TestCase):
         self.assertNotIn("close_first_setup", self.provision)
         # Nothing else opens it.
         self.assertEqual(
-            sum((APPLE / f).read_text().count("store.open_first_setup()")
-                for f in ("sks.rs", "sbio.rs", "sep.rs", "refkey.rs")), 1)
+            sum(f.read_text().count("store.open_first_setup()")
+                for f in APPLE.glob("*.rs")), 1)
+        # Each create, the one for a bag the host stores included, is marked as
+        # sent before it goes to the enclave.
+        send = function(self.sks, "sks_send_identity_create")
+        self.assertLess(send.index("intent.sending()"), send.index("self.sks_exchange_patient("))
+        self.assertEqual(self.sks.count("self.sks_send_identity_create("), 1)
         # Keybag intent syncs its parent directory before CREATE_KEYBAG is sent.
         keybag = (APPLE / "keybag.rs").read_text()
         record = function(keybag, "write_record")

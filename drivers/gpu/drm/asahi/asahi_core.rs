@@ -5,11 +5,15 @@
 
 mod alloc;
 mod binding;
+#[path = "../aurora/bind_tables.rs"]
+mod bind_tables;
 mod buffer;
 mod channel;
 mod cleanup;
 mod debug;
 mod driver;
+#[path = "../aurora/fw_compat.rs"]
+mod fw_compat;
 mod event;
 mod file;
 mod float;
@@ -170,7 +174,7 @@ module! {
         },
         compute_preempt: i32 {
             default: -1,
-            description: "Compute preemption (-1: G14X or Debug0; 0: off; nonzero: on)",
+            description: "Compute preemption (-1: G13, G14X or Debug0; 0: off; nonzero: on)",
         },
         fault_control: u32 {
             default: 0xb,
@@ -195,9 +199,9 @@ module! {
             default: 1,
             description: "G13/G14: drain GPU events on a dedicated receive worker (0: off)",
         },
-        legacy_rx_util_min: u32 {
-            default: 512,
-            description: "G13/G14: GPU event-drain utilization minimum (0..1024)",
+        legacy_rx_util_min: i32 {
+            default: -1,
+            description: "G13/G14: GPU event-drain utilization minimum (-1: auto, 0: off, 1..1024)",
         },
         compute_timeout_max_ms: u32 {
             default: 30000,
@@ -294,7 +298,7 @@ module! {
         },
         g15_plus_support: i32 {
             default: -1,
-            description: "M3+ (G15-G18) binding (-1=auto: off with DRM_AURORA, 0=off, 1=on)",
+            description: "M3+ binding (-1=auto: yield to compatible DRM_AURORA, 0=off, 1=on)",
         },
     },
 }
